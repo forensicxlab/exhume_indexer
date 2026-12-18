@@ -128,8 +128,8 @@ impl McpHandoff {
                 "MCP workspace overlaps original evidence"
             );
             ensure!(
-                !aliases(&self.manifest, component)?
-                    && !(self.is_folder && self.manifest.starts_with(component)),
+                !(aliases(&self.manifest, component)?
+                    || self.is_folder && self.manifest.starts_with(component)),
                 "MCP manifest overlaps original evidence"
             );
         }
@@ -158,7 +158,7 @@ impl McpHandoff {
             );
             for component in self.components.iter().chain(std::iter::once(&self.source)) {
                 ensure!(
-                    !aliases(&path, component)? && !(self.is_folder && path.starts_with(component)),
+                    !(aliases(&path, component)? || self.is_folder && path.starts_with(component)),
                     "An index or SQLite sidecar overlaps original evidence"
                 );
             }
