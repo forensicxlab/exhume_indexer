@@ -73,3 +73,23 @@ async fn obsolete_asset_catalogues_are_rejected_without_changes() -> Result<()> 
     assert_eq!(generation, "original");
     Ok(())
 }
+
+#[tokio::test]
+async fn recovery_v1_migrates_additively_without_losing_journal() -> Result<()> {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    ensure_schema(&pool).await?;
+    sqlx::raw_sql("DROP TABLE recovered_secrets; DROP TABLE recovered_stores; UPDATE recovery_schema SET version=1; INSERT INTO recovery_attempts(evidence_id,partition_id,target_id,details_json) VALUES(1,1,'retained','{}');").execute(&pool).await?;
+    ensure_schema(&pool).await?;
+    assert_eq!(count(&pool, "recovery_attempts").await, 1);
+    assert_eq!(count(&pool, "recovered_secrets").await, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT version FROM recovery_schema")
+            .fetch_one(&pool)
+            .await?,
+        2
+    );
+    Ok(())
+}

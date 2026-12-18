@@ -166,11 +166,7 @@ pub async fn identify_file_types_with_cancellation<T: Filesystem>(
         let prefix_result = fs.read_file_prefix(&record, SAMPLE_LEN).map_err(|error| {
             let unsupported = error
                 .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::Unsupported)
-                || matches!(
-                    error.downcast_ref::<exhume_filesystem::decmpfs::DecmpfsError>(),
-                    Some(exhume_filesystem::decmpfs::DecmpfsError::UnsupportedCompressionType(_))
-                );
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::Unsupported);
             (error.to_string(), unsupported)
         });
         let prefix = match prefix_result {

@@ -122,6 +122,26 @@ async fn run() -> Result<u8> {
                 .help("Optional path to a custom artifacts.yaml file."),
         )
         .arg(
+            Arg::new("search_index")
+                .long("search-index")
+                .value_parser(value_parser!(PathBuf))
+                .help("Optionally build keyword search and evidence relationships in this derived SQLite sidecar after extraction."),
+        )
+        .arg(
+            Arg::new("mcp_manifest")
+                .long("mcp-manifest")
+                .value_parser(value_parser!(PathBuf))
+                .requires("mcp_workspace")
+                .help("Publish a new MCP manifest after useful indexing coverage; explicitly enables writes to the separate MCP derived workspace."),
+        )
+        .arg(
+            Arg::new("mcp_workspace")
+                .long("mcp-workspace")
+                .value_parser(value_parser!(PathBuf))
+                .requires("mcp_manifest")
+                .help("Separate MCP derived workspace to record in --mcp-manifest."),
+        )
+        .arg(
             Arg::new("no_progress")
                 .long("no-progress")
                 .action(ArgAction::SetTrue)
@@ -153,7 +173,7 @@ async fn run() -> Result<u8> {
         )
         .init();
 
-    let body_path = matches
+    let mut body_path = matches
         .get_one::<String>("body")
         .expect("required by clap")
         .to_owned();
@@ -162,6 +182,14 @@ async fn run() -> Result<u8> {
         .get_one::<String>("database")
         .map(PathBuf::from)
         .unwrap_or_else(|| default_database_path(&body_path));
+    if matches.contains_id("mcp_manifest") && !recovery_options.retry {
+        body_path = Path::new(&body_path)
+            .canonicalize()
+            .context("Resolving evidence for the MCP handoff")?
+            .to_str()
+            .context("MCP evidence path must be valid UTF-8")?
+            .to_owned();
+    }
     let format = matches
         .get_one::<String>("format")
         .map(String::as_str)
@@ -186,10 +214,16 @@ async fn run() -> Result<u8> {
         matches.get_flag("password_stdin"),
     )
     .map_err(anyhow::Error::msg)?;
-    let detected_sector_size = if is_directory {
-        0
+    let (detected_sector_size, source_components) = if is_directory {
+        (0, vec![PathBuf::from(&body_path)])
     } else {
-        Body::open(body_path.clone(), format, &body_options)?.get_sector_size() as u64
+        let body = Body::open(body_path.clone(), format, &body_options)?;
+        let components = if matches.contains_id("mcp_manifest") {
+            body.backing_paths().map_err(anyhow::Error::msg)?
+        } else {
+            Vec::new()
+        };
+        (body.get_sector_size() as u64, components)
     };
 
     if !is_directory
@@ -207,6 +241,31 @@ async fn run() -> Result<u8> {
             log::warn!("--format is ignored when indexing a folder");
         }
     }
+
+    let mcp_handoff = if let Some(manifest) = matches.get_one::<PathBuf>("mcp_manifest") {
+        let workspace = matches
+            .get_one::<PathBuf>("mcp_workspace")
+            .context("--mcp-manifest requires --mcp-workspace")?;
+        Some(
+            cli::mcp_manifest::McpHandoff::prepare(cli::mcp_manifest::Request {
+                manifest,
+                workspace,
+                source: Path::new(&body_path),
+                components: &source_components,
+                index: &database_path,
+                search_index: matches
+                    .get_one::<PathBuf>("search_index")
+                    .map(PathBuf::as_path),
+                evidence_id,
+                format,
+                is_folder: is_directory,
+                retry: recovery_options.retry,
+            })
+            .await?,
+        )
+    } else {
+        None
+    };
 
     let pool = open_pool(&database_path).await?;
     ensure_tables(&pool).await?;
@@ -533,20 +592,73 @@ async fn run() -> Result<u8> {
             log::info!("{}", report.summary());
         }
     }
+    let search_status = if let Some(path) = matches.get_one::<PathBuf>("search_index") {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(130);
+        }
+        log::info!("Building evidence search index at {}", path.display());
+        match exhume_indexer::retrieval::build(
+            &pool,
+            path,
+            evidence_id,
+            &exhume_indexer::retrieval::BuildOptions::default(),
+            cancel.clone(),
+            None,
+        )
+        .await
+        {
+            Ok(status) => Some(status),
+            Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => return Ok(130),
+            Err(error) => return Err(error.context("building evidence search index")),
+        }
+    } else {
+        None
+    };
+    let mcp_manifest = if let Some(handoff) = &mcp_handoff {
+        if !cancel.load(std::sync::atomic::Ordering::Relaxed)
+            && matches!(
+                report.status,
+                exhume_indexer::IndexStatus::Complete
+                    | exhume_indexer::IndexStatus::CompletedWithIssues
+            )
+        {
+            handoff.write(&pool, &cancel).await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if matches.get_flag("json_report") {
         let mut json = serde_json::to_value(&report)?;
         json.as_object_mut()
             .context("index report must serialize as an object")?
             .insert("recovery".into(), serde_json::to_value(&recovery_report)?);
+        if let Some(search) = &search_status {
+            json.as_object_mut()
+                .context("index report must serialize as an object")?
+                .insert("search_index".into(), serde_json::to_value(search)?);
+        }
+        if let Some(manifest) = &mcp_manifest {
+            json.as_object_mut()
+                .context("index report must serialize as an object")?
+                .insert("mcp_manifest".into(), serde_json::to_value(manifest)?);
+        }
         println!("{}", serde_json::to_string(&json)?);
     }
-    Ok(if report.status == exhume_indexer::IndexStatus::Cancelled {
-        130
-    } else if report.status == exhume_indexer::IndexStatus::Complete {
-        0
-    } else {
-        2
-    })
+    Ok(
+        if report.status == exhume_indexer::IndexStatus::Cancelled
+            || (mcp_handoff.is_some() && cancel.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            130
+        } else if report.status == exhume_indexer::IndexStatus::Complete
+            && !search_status.is_some_and(|s| s.partial)
+        {
+            0
+        } else {
+            2
+        },
+    )
 }
 
 fn default_database_path(body_path: &str) -> PathBuf {

@@ -78,6 +78,38 @@ where
             "dpapi_master_key_mismatch",
         ));
     }
+    let path = job
+        .sources
+        .last()
+        .context("DPAPI source missing")?
+        .path
+        .clone();
+    if let Some(value) = secrets::lookup(
+        pool,
+        fs,
+        job,
+        &path,
+        |value| {
+            value["guid"]
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case(guid))
+                && value["sid"]
+                    .as_str()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(&sid))
+        },
+        cancel,
+    )
+    .await?
+    {
+        return MasterKey::from_bytes(
+            guid,
+            value
+                .expose()
+                .try_into()
+                .map_err(|_| blocked(RecoveryStatus::Malformed, "persisted_master_key_length"))?,
+        )
+        .map_err(map_error);
+    }
     let password = session.password(
         job,
         id,

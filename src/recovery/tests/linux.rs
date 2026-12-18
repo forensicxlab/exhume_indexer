@@ -203,11 +203,7 @@ async fn protected_stores_retry_after_restart_preserve_provenance_and_publicatio
         assert_eq!(parsed.jobs[0].status, RecoveryStatus::Complete);
         assert_eq!(
             parsed.jobs[0].method.as_deref(),
-            Some(if role == "gnome_keyring" {
-                "gnome_keyring_password"
-            } else {
-                "kwallet_password"
-            }),
+            Some("persisted_store_entry")
         );
         assert_eq!(
             parsed.jobs[0].store_validation.as_deref(),
@@ -230,7 +226,16 @@ async fn protected_stores_retry_after_restart_preserve_provenance_and_publicatio
         assert!(rows
             .iter()
             .any(|row| row["body"] == "BEGIN SYNTHETIC SIGNAL RECOVERY"));
-        let published = parsed.jobs[0].published_attempt_id;
+        let resumed = process(&pool, scope, &mut fs, &mut RecoverySession::default()).await?;
+        assert_eq!(resumed.jobs[0].status, RecoveryStatus::Complete);
+        assert!(!resumed.jobs[0].secret_refs.is_empty());
+        let saved =
+            secrets::page(&pool, scope.evidence_id, secrets::SecretQuery::default()).await?;
+        assert!(saved
+            .rows
+            .iter()
+            .any(|entry| entry.used_by.iter().any(|app| app == "Signal Desktop")));
+        let published = resumed.jobs[0].published_attempt_id;
         session.provide_password(
             &request.id,
             ParserSecret::new(b"SYNTHETIC-WRONG-PASSWORD".to_vec()),
@@ -280,14 +285,22 @@ async fn shared_store_prompts_once_and_other_accounts_stay_pending() -> Result<(
         None,
     )
     .await?;
-    assert_eq!(parsed.jobs.len(), 2);
+    assert_eq!(
+        parsed
+            .jobs
+            .iter()
+            .filter(|j| !stores::supports(&j.parser))
+            .count(),
+        2
+    );
     assert!(parsed
         .jobs
         .iter()
+        .filter(|j| !stores::supports(&j.parser))
         .all(|j| j.status == RecoveryStatus::Complete));
     assert_eq!(count(&pool, "artifact_objects").await, 12);
     let all = load_recovery_jobs(&pool, scope).await?;
-    assert_eq!(all.unresolved_count(), 1);
+    assert_eq!(all.unresolved_count(), 2);
     assert_ne!(all.requests()[0].id, alice.id);
     assert!(all
         .jobs

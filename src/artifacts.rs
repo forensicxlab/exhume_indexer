@@ -1150,13 +1150,15 @@ pub async fn identify_artefacts(
         None => default_yaml.to_string(),
     };
 
-    if let Err(error) =
-        sqlx::query("DELETE FROM recovery_jobs WHERE evidence_id=? AND partition_id=?")
-            .bind(evidence_id)
-            .bind(partition_id)
-            .execute(pool)
-            .await
-    {
+    let invalidation: anyhow::Result<()> = async {
+        let mut tx=pool.begin().await?;
+        sqlx::query("DELETE FROM recovered_secrets WHERE target_id IN (SELECT target_id FROM recovered_stores WHERE evidence_id=? AND partition_id=?)").bind(evidence_id).bind(partition_id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM recovered_stores WHERE evidence_id=? AND partition_id=?").bind(evidence_id).bind(partition_id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM recovery_jobs WHERE evidence_id=? AND partition_id=?").bind(evidence_id).bind(partition_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }.await;
+    if let Err(error) = invalidation {
         error!("Failed to invalidate recovery jobs before identification: {error}");
         send_progress(
             &tx_progress,

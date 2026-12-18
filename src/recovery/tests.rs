@@ -10,6 +10,8 @@ use std::path::Path;
 mod assets;
 mod engine;
 mod schema;
+#[path = "tests/stores.rs"]
+mod store_views;
 
 #[cfg(feature = "sqlcipher")]
 mod linux;
@@ -25,7 +27,18 @@ async fn recovery_can_run_in_a_spawned_multithread_task() -> Result<()> {
     .await?;
     let (pool, scope, mut fs, _) = index(root.path()).await?;
     let result = tokio::spawn(async move {
-        process(&pool, scope, &mut fs, &mut RecoverySession::default()).await
+        assert!(
+            crate::publication::state(&pool, scope.evidence_id)
+                .await?
+                .tracked
+        );
+        let before = crate::publication::revision(&pool, scope.evidence_id).await?;
+        let result = process(&pool, scope, &mut fs, &mut RecoverySession::default()).await?;
+        assert_ne!(
+            before,
+            crate::publication::revision(&pool, scope.evidence_id).await?
+        );
+        Ok::<_, anyhow::Error>(result)
     })
     .await??;
     assert_eq!(result.jobs.len(), 1);
@@ -132,7 +145,7 @@ async fn process(
     fs: &mut FolderFS,
     session: &mut RecoverySession,
 ) -> Result<RecoveryReport> {
-    process_recovery_jobs(
+    let mut report = process_recovery_jobs(
         scope,
         pool,
         fs,
@@ -142,7 +155,9 @@ async fn process(
         None,
         None,
     )
-    .await
+    .await?;
+    report.jobs.retain(|job| !stores::supports(&job.parser));
+    Ok(report)
 }
 async fn count(pool: &SqlitePool, table: &str) -> i64 {
     sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
@@ -566,7 +581,7 @@ async fn macos_systemkeys_hex_case_is_scoped_and_ambiguous_names_stay_unresolved
         assert_eq!(recovered.jobs[0].status, RecoveryStatus::Complete);
         assert_eq!(
             recovered.jobs[0].method.as_deref(),
-            Some("keychain_login_password_protected_entropy")
+            Some("persisted_store_entry")
         );
         assert!(recovered.jobs[0]
             .sources
@@ -601,7 +616,7 @@ async fn macos_direct_and_indirect_routes_continue_past_pending_profiles() -> Re
             None,
         )
         .await?;
-        assert_eq!(pending.unresolved_count(), 1);
+        assert_eq!(pending.unresolved_count(), 2);
         assert!(
             count(&pool, "artifact_objects").await > 6,
             "ordinary Keychain metadata and Bob's profile should be parsed"
@@ -628,6 +643,13 @@ async fn macos_direct_and_indirect_routes_continue_past_pending_profiles() -> Re
             None,
         )
         .await?;
+        let recovered = RecoveryReport {
+            jobs: recovered
+                .jobs
+                .into_iter()
+                .filter(|j| !stores::supports(&j.parser))
+                .collect(),
+        };
         assert_eq!(recovered.jobs[0].status, RecoveryStatus::Complete);
         assert_eq!(
             recovered.jobs[0]
@@ -677,11 +699,13 @@ async fn missing_systemkeys_preserves_uncertainty_and_raw_key_bypasses_missing_i
         ),
     )?;
     let blocked = process(&pool, scope, &mut fs, &mut session).await?;
-    assert_eq!(blocked.jobs[0].status, RecoveryStatus::MissingEvidence);
-    assert_eq!(
-        blocked.jobs[0].reason,
-        "direct_authentication_failed_systemkeys_companion_missing"
-    );
+    assert_eq!(blocked.jobs[0].status, RecoveryStatus::AuthenticationFailed);
+    assert_eq!(blocked.jobs[0].reason, "keychain_authentication_failed");
+    assert_eq!(blocked.requests().len(), 1);
+    assert!(blocked.jobs[0]
+        .findings
+        .iter()
+        .any(|finding| finding == "optional_systemkeys_companion_absent"));
     session.provide_secret(
         &blocked.jobs[0].target_id,
         "database_key",
@@ -868,5 +892,99 @@ async fn keychain_selector_misses_are_store_scoped_before_password_input() -> Re
     assert_eq!(failure.status, RecoveryStatus::MissingEvidence);
     assert_eq!(failure.reason, "keychain_item_missing");
     assert!(job.credentials.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "sqlcipher")]
+#[tokio::test]
+async fn retained_candidate_requires_scoped_consent_and_revalidates_changed_evidence() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    macos(root.path(), true, false).await?;
+    let config_path = root
+        .path()
+        .join("Users/alice/Library/Application Support/Signal/config.json");
+    let mut config = vectors()["macos_config"].clone();
+    config["key"] = vectors()["database_key"].clone();
+    std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
+    let (pool, scope, mut fs, _) = index(root.path()).await?;
+    let pending = process(&pool, scope, &mut fs, &mut RecoverySession::default()).await?;
+    let job = &pending.jobs[0];
+    assert_eq!(job.status, RecoveryStatus::NeedsInput);
+    assert_eq!(job.candidates.len(), 1);
+    assert_eq!(job.candidates[0].source_field, "key");
+    assert!(job.selected_candidate.is_none());
+    assert_eq!(job.object_count, 0);
+    let json = serde_json::to_string(job)?;
+    assert!(!json.contains(vectors()["database_key"].as_str().unwrap()));
+    let mut session = RecoverySession::default();
+    session.provide_candidate(&job.target_id, &job.candidates[0].id)?;
+    session.validate_scope(&pending)?;
+    // An explicit default must not change the identity of the same cipher profile.
+    session.provide_target_parameter(
+        &job.target_id,
+        "cipher_version",
+        exhume_artefacts::ParserOptionValue::Integer(4),
+    )?;
+    let recovered = process(&pool, scope, &mut fs, &mut session).await?;
+    assert_eq!(recovered.jobs[0].status, RecoveryStatus::Complete);
+    assert_eq!(
+        recovered.jobs[0].method.as_deref(),
+        Some("retained_config_key")
+    );
+    assert!(recovered.jobs[0].store_validation.is_none());
+    assert_eq!(
+        recovered.jobs[0].selected_candidate,
+        Some(job.candidates[0].id.clone())
+    );
+    let published = recovered.jobs[0].published_attempt_id;
+    // Same-size changed evidence invalidates consent and preserves publication.
+    config["key"] = serde_json::Value::String("00".repeat(32));
+    std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
+    let changed = process(&pool, scope, &mut fs, &mut session).await?;
+    assert_eq!(changed.jobs[0].status, RecoveryStatus::ValidationFailed);
+    assert_eq!(changed.jobs[0].reason, "recovery_candidate_stale");
+    assert_eq!(changed.jobs[0].published_attempt_id, published);
+    assert!(changed.jobs[0].candidates.is_empty());
+    assert!(changed.jobs[0].selected_candidate.is_none());
+    Ok(())
+}
+
+#[cfg(feature = "sqlcipher")]
+#[tokio::test]
+async fn rejected_retained_key_does_not_block_authenticated_store_recovery() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    macos(root.path(), false, false).await?;
+    let path = root
+        .path()
+        .join("Users/alice/Library/Application Support/Signal/config.json");
+    let mut config = vectors()["macos_config"].clone();
+    config["key"] = serde_json::Value::String("00".repeat(32));
+    std::fs::write(path, serde_json::to_vec(&config)?)?;
+    let (pool, scope, mut fs, _) = index(root.path()).await?;
+    let mut session = RecoverySession::default();
+    let pending = process(&pool, scope, &mut fs, &mut session).await?;
+    assert!(pending.jobs[0].candidates.is_empty());
+    assert!(pending.jobs[0]
+        .findings
+        .iter()
+        .any(|finding| finding == "retained_config_key_not_validated"));
+    session.provide_password(
+        &pending.requests()[0].id,
+        ParserSecret::new(
+            vectors()["macos_password"]
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+        ),
+    )?;
+    let recovered = process(&pool, scope, &mut fs, &mut session).await?;
+    assert_eq!(recovered.jobs[0].status, RecoveryStatus::Complete);
+    assert_eq!(
+        recovered.jobs[0].method.as_deref(),
+        Some("persisted_store_entry")
+    );
+    assert!(recovered.jobs[0].selected_candidate.is_none());
     Ok(())
 }

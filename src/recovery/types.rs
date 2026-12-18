@@ -80,6 +80,17 @@ pub struct CredentialRequirement {
     pub needed: bool,
 }
 
+/// A validated alternative found in acquired evidence. Contains no secret bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryCandidate {
+    pub id: String,
+    pub label: String,
+    pub source_role: String,
+    pub source_field: String,
+    /// Precisely the check performed, not a claim of full application integrity.
+    pub validation: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryJob {
     pub scope: RecoveryScope,
@@ -98,6 +109,16 @@ pub struct RecoveryJob {
     pub credentials: Vec<CredentialRequirement>,
     #[serde(default)]
     pub inputs: Vec<exhume_artefacts::ParserInputRequest>,
+    #[serde(default)]
+    pub candidates: Vec<RecoveryCandidate>,
+    #[serde(default)]
+    pub selected_candidate: Option<String>,
+    /// Independent observations; do not infer a required dependency from absence.
+    #[serde(default)]
+    pub findings: Vec<String>,
+    /// Exact persisted entries used by this attempt; values live in dedicated tables.
+    #[serde(default)]
+    pub secret_refs: Vec<String>,
     pub method: Option<String>,
     pub option_specs: Vec<RecoveryOptionSpec>,
     /// Non-secret parser options only. Secret values are operation-local.

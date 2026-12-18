@@ -1179,6 +1179,23 @@ artifacts:
     tag: "Firefox"
     category: "application"
 
+  - name: "macOS Contacts AddressBook Database"
+    description: "Core Data Contacts entities, phone and email values; includes acquired Sources stores"
+    paths:
+      - path: '^/Users/[^/]+/Library/Application Support/AddressBook/(?:Sources/[^/]+/)?AddressBook-v[0-9]+\.abcddb$'
+        regexp: true
+    parser: "macos_contacts"
+    tag: "contacts"
+    category: "application"
+
+  - name: "macOS Contacts AddressBook Companions"
+    description: "Acquired Contacts WAL/SHM sidecars"
+    paths:
+      - path: '^/Users/[^/]+/Library/Application Support/AddressBook/(?:Sources/[^/]+/)?AddressBook-v[0-9]+\.abcddb-(wal|shm)$'
+        regexp: true
+    tag: "contacts"
+    category: "application"
+
   - name: "macOS iMessage Database"
     description: "Messages chat database containing SMS/iMessage conversation metadata and content"
     paths:
@@ -1210,6 +1227,8 @@ artifacts:
   - name: "macOS WhatsApp Companion Files and Media"
     description: "WhatsApp desktop ChatStorage WAL/SHM sidecars and referenced media files"
     paths:
+      - path: '^/Users/[^/]+/Library/Group Containers/group\.net\.whatsapp\.WhatsApp\.shared/ContactsV2\.sqlite(?:-(wal|shm))?$'
+        regexp: true
       - path: '^/Users/[^/]+/Library/Group Containers/group\.net\.whatsapp\.WhatsApp\.shared/ChatStorage\.sqlite-(wal|shm)$'
         regexp: true
       - path: '^/Users/[^/]+/Library/Group Containers/group\.net\.whatsapp\.WhatsApp\.shared/Message/Media/.*$'
@@ -1416,6 +1435,8 @@ artifacts:
   - name: "iOS WhatsApp Companion Files and Media"
     description: "WhatsApp iOS WAL/SHM files, preferences and media references"
     paths:
+      - path: '^(?:/[^/]+)*/private/var/mobile/Containers/Shared/AppGroup/[^/]+/(?:net\.whatsapp\.WhatsApp\.shared/)?ContactsV2\.sqlite(?:-(wal|shm))?$'
+        regexp: true
       - path: '^(?:/[^/]+)*/private/var/mobile/Containers/Shared/AppGroup/[^/]+/ChatStorage\.sqlite-(shm|wal)$'
         regexp: true
       - path: '^(?:/[^/]+)*/private/var/mobile/Containers/Shared/AppGroup/[^/]+/net\.whatsapp\.WhatsApp\.shared/ChatStorage\.sqlite-(shm|wal)$'

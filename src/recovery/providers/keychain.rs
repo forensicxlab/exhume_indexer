@@ -72,6 +72,22 @@ where
             },
         ));
     }
+    if let Some(value) = secrets::lookup(
+        pool,
+        fs,
+        job,
+        &path,
+        |selector| {
+            selector["service_hex"].as_str() == Some(hex::encode(service).as_str())
+                && selector["account_hex"].as_str() == Some(hex::encode(account).as_str())
+        },
+        cancel,
+    )
+    .await?
+    {
+        job.store_validation = Some("keychain_database_blob".into());
+        return Ok(value);
+    }
     let salt = parsed
         .protected_entropy_identifier()
         .ok_or_else(|| blocked(RecoveryStatus::Malformed, "keychain_database_blob_missing"))?;
@@ -117,6 +133,8 @@ where
             unlocked
         }
         Err(KeychainError::AuthenticationFailed) => {
+            job.findings
+                .push("keychain_direct_authentication_failed".into());
             let data = read_dependency(
                 pool,
                 fs,
@@ -128,9 +146,11 @@ where
             )
             .await?
             .ok_or_else(|| {
+                job.findings
+                    .push("optional_systemkeys_companion_absent".into());
                 blocked(
-                    RecoveryStatus::MissingEvidence,
-                    "direct_authentication_failed_systemkeys_companion_missing",
+                    RecoveryStatus::AuthenticationFailed,
+                    "keychain_authentication_failed",
                 )
             })?;
             let value =

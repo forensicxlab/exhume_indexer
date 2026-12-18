@@ -1,3 +1,6 @@
+/// Rebuildable contact/account observations and attributed message queries.
+pub mod contacts;
+pub mod correlation;
 use exhume_body::{Body, BodyOpenOptions};
 use exhume_filesystem::detected_fs::{detect_filesystem, KeyMaterial};
 use exhume_filesystem::folder_impl::FolderFS;
@@ -12,9 +15,13 @@ use tokio::sync::mpsc::Sender;
 pub mod artifacts;
 pub mod assets;
 pub mod identification;
+/// Durable publication tokens for derived search and graph projections.
+pub mod publication;
 /// Application recovery, scoped pending inputs and targeted retries.
 pub mod recovery;
 pub mod report;
+/// Optional derived keyword, semantic and relationship search.
+pub mod retrieval;
 pub use report::{
     index_filesystem_with_report, latest_inventory_report, load_index_report, IndexReport,
     IndexStatus,
@@ -862,6 +869,7 @@ pub async fn ensure_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     report::ensure_schema(pool).await?;
     recovery::ensure_schema(pool).await?;
     assets::ensure_schema(pool).await?;
+    publication::ensure_schema(pool).await?;
     Ok(())
 }
 

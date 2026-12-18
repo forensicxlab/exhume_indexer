@@ -17,11 +17,13 @@ pub fn arguments(command: Command) -> Command {
         .arg(Arg::new("credential_file").long("credential-file").action(ArgAction::Append).value_name("STORE_ID=PATH").help("Read an exact acquired-store password, scoped to its reported ID; no newline trimming."))
         .arg(Arg::new("recovery_secret_file").long("recovery-secret-file").action(ArgAction::Append).value_name("TARGET_ID:OPTION=PATH").help("Read an exact secret for a declared parser option on one target."))
         .arg(Arg::new("recovery_option").long("recovery-option").action(ArgAction::Append).value_name("PARSER:OPTION=JSON").help("Set a declared non-secret parser option using a JSON string, integer or boolean."))
+        .arg(Arg::new("recovery_candidate").long("recovery-candidate").action(ArgAction::Append).value_name("TARGET_ID=CANDIDATE_ID").requires("retry_recovery").help("Explicitly use a reported validated evidence candidate; revalidated on retry."))
         .arg(Arg::new("no_recovery_input").long("no-recovery-input").action(ArgAction::SetTrue).help("Do not prompt; unresolved targets remain available for retry."))
 }
 pub struct RecoveryCli {
     pub retry: bool,
     pub selected: Vec<String>,
+    candidates: Vec<(String, String)>,
     passwords: Vec<(String, PathBuf)>,
     secrets: Vec<(String, String, PathBuf)>,
     parameters: Vec<(String, String, ParserOptionValue)>,
@@ -86,6 +88,7 @@ impl RecoveryCli {
                 .flatten()
                 .cloned()
                 .collect(),
+            candidates: entries(matches, "recovery_candidate")?,
             passwords,
             secrets,
             parameters,
@@ -102,6 +105,9 @@ impl RecoveryCli {
         Ok(options)
     }
     pub fn load_secrets(&self, session: &mut RecoverySession) -> Result<()> {
+        for (target, candidate) in &self.candidates {
+            session.provide_candidate(target, candidate)?;
+        }
         for (id, path) in &self.passwords {
             session.provide_password(id, read_secret(path)?)?;
         }
@@ -140,7 +146,33 @@ impl RecoveryCli {
             return Ok(Vec::new());
         }
         let mut retry = BTreeSet::new();
+        for job in &report.jobs {
+            if job.status.is_published() {
+                continue;
+            }
+            for candidate in &job.candidates {
+                let Some(answer) = prompt(&format!(
+                    "{} — use {} from {}::{} ({})? [yes/No]: ",
+                    job.application,
+                    candidate.label,
+                    candidate.source_role,
+                    candidate.source_field,
+                    candidate.validation
+                ))?
+                else {
+                    return Ok(retry.into_iter().collect());
+                };
+                if answer.expose().eq_ignore_ascii_case(b"yes") {
+                    session.provide_candidate(&job.target_id, &candidate.id)?;
+                    retry.insert(job.target_id.clone());
+                    break;
+                }
+            }
+        }
         for request in report.requests() {
+            if request.targets.iter().all(|target| retry.contains(target)) {
+                continue;
+            }
             let label = format!(
                 "{} ({} targets; Ctrl-D to defer): ",
                 request.label,
@@ -153,6 +185,9 @@ impl RecoveryCli {
             retry.extend(request.targets);
         }
         for job in &report.jobs {
+            if retry.contains(&job.target_id) {
+                continue;
+            }
             for request in &job.inputs {
                 if request.value_type != exhume_artefacts::ParserOptionType::Secret {
                     continue;

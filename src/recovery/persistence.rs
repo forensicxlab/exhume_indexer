@@ -25,10 +25,10 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             sqlx::query_scalar("SELECT version FROM recovery_schema WHERE id=1")
                 .fetch_optional(pool)
                 .await?;
-        if version == Some(1) {
+        if version == Some(2) {
             return Ok(());
         }
-        if version.is_some() {
+        if version.is_some() && version != Some(1) {
             return Err(sqlx::Error::Protocol(
                 "unsupported recovery schema version".into(),
             ));
@@ -36,6 +36,10 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     for statement in r#"
+    CREATE TABLE IF NOT EXISTS recovered_stores(target_id TEXT PRIMARY KEY,evidence_id INTEGER NOT NULL,partition_id INTEGER NOT NULL,inventory_run_id INTEGER,path TEXT NOT NULL,fingerprint TEXT NOT NULL,sources_json TEXT NOT NULL,validation TEXT NOT NULL,limitations_json TEXT NOT NULL,partial INTEGER NOT NULL,attempt_id INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_recovered_stores_scope ON recovered_stores(evidence_id,partition_id,path);
+    CREATE TABLE IF NOT EXISTS recovered_secrets(id TEXT PRIMARY KEY,target_id TEXT NOT NULL,operation TEXT NOT NULL DEFAULT 'store',info_json TEXT NOT NULL,selector_json TEXT NOT NULL,value BLOB,sources_json TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_recovered_secrets_target ON recovered_secrets(target_id,id);
     CREATE TABLE IF NOT EXISTS recovery_schema(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS recovery_jobs(evidence_id INTEGER NOT NULL,partition_id INTEGER NOT NULL,target_id TEXT PRIMARY KEY,artifact_id INTEGER NOT NULL,parser TEXT NOT NULL,status TEXT NOT NULL,details_json TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS idx_recovery_jobs_scope ON recovery_jobs(evidence_id,partition_id,status);
@@ -49,15 +53,12 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let version: Option<i64> = sqlx::query_scalar("SELECT version FROM recovery_schema WHERE id=1")
         .fetch_optional(&mut *tx)
         .await?;
-    if version.is_none() {
-        sqlx::query("INSERT INTO recovery_schema(id,version) VALUES(1,1)")
-            .execute(&mut *tx)
-            .await?;
-    } else if version != Some(1) {
+    if version.is_some() && version != Some(1) && version != Some(2) {
         return Err(sqlx::Error::Protocol(
             "unsupported recovery schema version".into(),
         ));
     }
+    sqlx::query("INSERT INTO recovery_schema(id,version) VALUES(1,2) ON CONFLICT(id) DO UPDATE SET version=2").execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -91,7 +92,10 @@ pub async fn load_recovery_jobs(pool: &SqlitePool, scope: RecoveryScope) -> Resu
             .collect::<std::result::Result<_, _>>()?,
     })
 }
-async fn guard_inventory(tx: &mut Transaction<'_, Sqlite>, job: &RecoveryJob) -> Result<()> {
+pub(super) async fn guard_inventory(
+    tx: &mut Transaction<'_, Sqlite>,
+    job: &RecoveryJob,
+) -> Result<()> {
     let current: Option<i64> = sqlx::query_scalar(
         "SELECT run_id FROM index_inventory WHERE evidence_id=? AND partition_id=?",
     )
@@ -111,7 +115,10 @@ async fn guard_inventory(tx: &mut Transaction<'_, Sqlite>, job: &RecoveryJob) ->
     );
     Ok(())
 }
-async fn begin_attempt(tx: &mut Transaction<'_, Sqlite>, job: &mut RecoveryJob) -> Result<i64> {
+pub(super) async fn begin_attempt(
+    tx: &mut Transaction<'_, Sqlite>,
+    job: &mut RecoveryJob,
+) -> Result<i64> {
     guard_inventory(tx, job).await?;
     // Another invocation may have published while this one prepared its input.
     // A failed attempt must retain that latest publication too.
@@ -130,7 +137,7 @@ async fn begin_attempt(tx: &mut Transaction<'_, Sqlite>, job: &mut RecoveryJob) 
     job.attempt_id = Some(id);
     Ok(id)
 }
-async fn finish_attempt(
+pub(super) async fn finish_attempt(
     tx: &mut Transaction<'_, Sqlite>,
     job: &RecoveryJob,
     id: i64,

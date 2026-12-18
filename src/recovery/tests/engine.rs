@@ -392,3 +392,35 @@ async fn preparation_filter_excludes_unrelated_sources_before_decoding_them() ->
         .all(|job| job.parser == "example_a" && job.status == RecoveryStatus::NeedsInput));
     Ok(())
 }
+
+#[tokio::test]
+async fn accepted_candidates_cannot_parse_sources_changed_after_validation() -> Result<()> {
+    let (root, pool, scope, mut fs, registry) = setup().await?;
+    let report = process_recovery_jobs_with(
+        &Examples { two_stores: false },
+        scope,
+        &pool,
+        &mut fs,
+        &registry,
+        &mut RecoverySession::default(),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    let mut job = report.jobs[0].clone();
+    let staged = evidence::stage_input(&pool, &mut fs, &mut job, &[], 4096, None).await?;
+    drop(staged);
+    job.selected_candidate = Some("synthetic accepted candidate".into());
+    drop(evidence::stage_input(&pool, &mut fs, &mut job, &[], 4096, None).await?);
+    let path = root.path().join(job.primary_path.trim_start_matches('/'));
+    std::fs::write(path, b"different app data")?;
+    let Err(error) = evidence::stage_input(&pool, &mut fs, &mut job, &[], 4096, None).await else {
+        anyhow::bail!("changed source accepted");
+    };
+    assert_eq!(
+        error.downcast_ref::<PreparationFailure>().unwrap().reason,
+        "recovery_candidate_source_changed"
+    );
+    Ok(())
+}

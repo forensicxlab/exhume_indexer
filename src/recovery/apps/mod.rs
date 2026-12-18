@@ -24,16 +24,7 @@ where
         manages_parser(parser)
     }
     fn describe(&self, parser: &str, source: &RecoverySource) -> Option<TargetDescription> {
-        match application(parser)? {
-            Application::Signal => {
-                let (root_path, platform) = signal::profile(&source.path);
-                Some(TargetDescription {
-                    application: "Signal Desktop".into(),
-                    root_path,
-                    platform,
-                })
-            }
-        }
+        describe(parser, source)
     }
     async fn prepare(&self, context: PreparationContext<'_, F>) -> Result<PreparedParser> {
         match application(&context.job.parser) {
@@ -42,6 +33,19 @@ where
                 RecoveryStatus::Unsupported,
                 "preparation_not_registered",
             )),
+        }
+    }
+}
+
+pub(super) fn describe(parser: &str, source: &RecoverySource) -> Option<TargetDescription> {
+    match application(parser)? {
+        Application::Signal => {
+            let (root_path, platform) = signal::profile(&source.path);
+            Some(TargetDescription {
+                application: "Signal Desktop".into(),
+                root_path,
+                platform,
+            })
         }
     }
 }

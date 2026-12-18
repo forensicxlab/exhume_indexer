@@ -74,7 +74,12 @@ mod encrypted {
         let index = temp.path().join("index.sqlite");
         let (output, pending) = run(&root, &index, &["--extract-artefacts"])?;
         assert_eq!(output.status.code(), Some(2));
-        let job = &pending["recovery"]["jobs"][0];
+        let job = pending["recovery"]["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["parser"] == "desktop_signal")
+            .unwrap();
         assert_eq!(job["platform"], "linux");
         assert_eq!(job["status"], "needs_input");
         let password = temp.path().join("password.bin");
@@ -96,17 +101,42 @@ mod encrypted {
                 &mapping,
             ],
         )?;
+        // The application is complete; the wallet's unsupported stream entry
+        // remains an explicit partial result rather than disappearing silently.
         assert_eq!(
             output.status.code(),
-            Some(0),
+            Some(2),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(retried["run_id"], pending["run_id"]);
         assert_eq!(retried["indexed_paths"], pending["indexed_paths"]);
-        assert_eq!(retried["recovery_issues"], 0);
-        assert_eq!(retried["recovery"]["jobs"][0]["method"], "kwallet_password");
-        assert_eq!(retried["recovery"]["jobs"][0]["status"], "complete");
+        assert_eq!(retried["recovery_issues"], 1);
+        let jobs = retried["recovery"]["jobs"].as_array().unwrap();
+        let app = jobs
+            .iter()
+            .find(|j| j["parser"] == "desktop_signal")
+            .unwrap();
+        let wallet = jobs
+            .iter()
+            .find(|j| j["parser"] == "linux_kwallet")
+            .unwrap();
+        assert_eq!(app["method"], "persisted_store_entry");
+        assert_eq!(app["status"], "complete");
+        assert_eq!(app["secret_refs"].as_array().unwrap().len(), 1);
+        assert_eq!(wallet["status"], "partial");
+        let (resumed_output, resumed) = run(
+            &root,
+            &index,
+            &["--retry-recovery", "--partition-id", &partition],
+        )?;
+        assert_eq!(resumed_output.status.code(), Some(2));
+        assert_eq!(resumed["run_id"], pending["run_id"]);
+        assert!(resumed["recovery"]["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["parser"] == "desktop_signal" && j["status"] == "complete"));
         assert_eq!(std::fs::read(&database_file)?, before);
         assert_eq!(
             std::fs::read(directory.join("kdewallet.kwl"))?,
@@ -209,7 +239,7 @@ mod encrypted {
         let before = std::fs::read(&encrypted)?;
         let (initial_output, initial) = run(&source, &database, &["--extract-artefacts"])?;
         assert_eq!(initial_output.status.code(), Some(2));
-        assert_eq!(initial["recovery_issues"], 1);
+        assert_eq!(initial["recovery_issues"], 2);
         assert_eq!(initial["recovery"]["jobs"][0]["status"], "needs_input");
         let credential = initial["recovery"]["jobs"][0]["credentials"][0]["id"]
             .as_str()
@@ -269,6 +299,11 @@ mod encrypted {
         .fetch_one(&mut connection)
         .await?;
         assert_eq!(master_keys, 1);
+        let saved: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM recovered_secrets WHERE length(value)=64")
+                .fetch_one(&mut connection)
+                .await?;
+        assert_eq!(saved, 1);
         connection.close().await?;
         Ok(())
     }

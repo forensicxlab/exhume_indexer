@@ -7,12 +7,29 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default)]
 pub struct RecoverySession {
     pub limits: RecoveryLimits,
+    candidates: BTreeMap<String, String>,
     passwords: BTreeMap<String, ParserSecret>,
     secrets: BTreeMap<(String, String), ParserSecret>,
     parameters: BTreeMap<(String, String), ParserOptionValue>,
     target_parameters: BTreeMap<(String, String), ParserOptionValue>,
 }
 impl RecoverySession {
+    /// Explicit, operation-local acceptance of a reported evidence candidate.
+    /// The preparation must revalidate its bytes and identity before use.
+    pub fn provide_candidate(&mut self, target: &str, candidate: &str) -> Result<()> {
+        ensure!(
+            valid_id(target, "recovery-target-") && valid_id(candidate, "recovery-candidate-"),
+            "invalid recovery candidate selector"
+        );
+        self.candidates.insert(target.into(), candidate.into());
+        Ok(())
+    }
+    pub fn candidate(&self, target: &str) -> Option<&str> {
+        self.candidates.get(target).map(String::as_str)
+    }
+    pub fn has_password(&self, id: &str) -> bool {
+        self.passwords.contains_key(id)
+    }
     pub fn provide_password(&mut self, id: &str, password: ParserSecret) -> Result<()> {
         ensure!(
             valid_id(id, "recovery-store-"),
@@ -84,6 +101,7 @@ impl RecoverySession {
                 + self.secrets.len()
                 + self.parameters.len()
                 + self.target_parameters.len()
+                + self.candidates.len()
                 <= 4096,
             "too many recovery inputs"
         );
@@ -96,6 +114,17 @@ impl RecoverySession {
                     .any(|credential| &credential.id == id))),
             "credential ID is outside the selected inventory scope"
         );
+        for (target, candidate) in &self.candidates {
+            ensure!(
+                report.jobs.iter().any(|job| &job.target_id == target
+                    && job.candidates.iter().any(|item| &item.id == candidate)),
+                "candidate is outside the selected inventory scope"
+            );
+            ensure!(
+                !self.secrets.keys().any(|(id, _)| id == target),
+                "candidate and application secret cannot be combined"
+            );
+        }
         for (target, name) in self.secrets.keys() {
             ensure!(
                 report.jobs.iter().any(|job| &job.target_id == target

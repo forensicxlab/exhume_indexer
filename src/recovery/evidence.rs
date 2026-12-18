@@ -271,10 +271,38 @@ where
             path,
         ));
     }
+    if job.selected_candidate.is_some() {
+        let expected = job
+            .sources
+            .iter()
+            .filter(|source| {
+                source.role == "primary" || specs.iter().any(|spec| spec.role == source.role)
+            })
+            .collect::<Vec<_>>();
+        if expected.len() != sources.len()
+            || sources.iter().any(|source| {
+                !expected.iter().any(|old| {
+                    old.role == source.role
+                        && old.path == source.path
+                        && old.sha256 == source.sha256
+                        && old.sha256.is_some()
+                })
+            })
+        {
+            return Err(blocked(
+                RecoveryStatus::ValidationFailed,
+                "recovery_candidate_source_changed",
+            ));
+        }
+    }
     *job.sources
         .first_mut()
         .context("recovery primary source missing")? = sources.remove(0);
-    job.sources.extend(sources);
+    for source in sources {
+        job.sources
+            .retain(|existing| !(existing.role == source.role && existing.path == source.path));
+        job.sources.push(source);
+    }
     Ok(StagedInput {
         files,
         cancel,

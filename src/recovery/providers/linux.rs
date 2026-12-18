@@ -103,6 +103,25 @@ where
             "credential_gnome_keyring_item_missing",
         ));
     }
+    if let Some(value) = secrets::lookup(
+        pool,
+        fs,
+        job,
+        &path,
+        |value| {
+            selectors.iter().any(|selector| {
+                selector
+                    .iter()
+                    .all(|(name, expected)| value["attributes"][*name].as_str() == Some(*expected))
+            })
+        },
+        cancel,
+    )
+    .await?
+    {
+        job.store_validation = Some("gnome_keyring_unkeyed_md5_checksum".into());
+        return Ok(value);
+    }
     let (id, label) = credential(job, &path, "GNOME Keyring", home);
     let password = session.password(job, id, label)?;
     let unlocked =
@@ -340,6 +359,19 @@ where
             RecoveryStatus::MissingEvidence,
             "credential_kwallet_entry_missing",
         ));
+    }
+    if let Some(value) = secrets::lookup(
+        pool,
+        fs,
+        job,
+        &path,
+        |value| value["folder"].as_str() == Some(folder) && value["name"].as_str() == Some(entry),
+        cancel,
+    )
+    .await?
+    {
+        job.store_validation = Some("kwallet_encrypted_unkeyed_checksum".into());
+        return Ok(value);
     }
     let (id, label) = credential(job, &path, "KWallet", home);
     let password = session.password(job, id, label)?;

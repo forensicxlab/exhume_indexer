@@ -103,6 +103,12 @@ where
         .map_err(|_| blocked(RecoveryStatus::FileRead, "database_header_read_failed"))?;
     drop(reader);
     if &header == b"SQLite format 3\0" {
+        if session.candidate(&job.target_id).is_some() {
+            return Err(blocked(
+                RecoveryStatus::ValidationFailed,
+                "recovery_candidate_stale",
+            ));
+        }
         job.method = Some("plaintext_database".into());
         return Ok(None);
     }
@@ -132,6 +138,12 @@ where
         .ok_or_else(|| blocked(RecoveryStatus::MissingEvidence, "signal_config_missing"))?;
     let config = SignalKeyEnvelope::parse(&bytes).map_err(map_signal_error)?;
     if let Some(key) = config.plaintext_key() {
+        if session.candidate(&job.target_id).is_some() {
+            return Err(blocked(
+                RecoveryStatus::ValidationFailed,
+                "recovery_candidate_stale",
+            ));
+        }
         job.method = Some("plaintext_config_key".into());
         return Ok(Some(key));
     }
@@ -139,6 +151,75 @@ where
         return Err(blocked(
             RecoveryStatus::Unsupported,
             "key_envelope_unsupported",
+        ));
+    }
+    job.candidates.clear();
+    if let Some(key) = config.retained_plaintext_key() {
+        use exhume_artefacts::formats::sqlite::sqlcipher::{
+            inspect_database, SqlCipherKey, SqlCipherProfile,
+        };
+        let registry = exhume_artefacts::parsers::build_registry();
+        let parser = registry
+            .get("desktop_signal")
+            .context("Signal parser unavailable")?;
+        let input = stage_input(
+            pool,
+            fs,
+            job,
+            parser.companion_specs(),
+            session.limits.input_bytes,
+            cancel,
+        )
+        .await?;
+        let version = job.parameters.get("cipher_version");
+        let profile = if version == Some(&exhume_artefacts::ParserOptionValue::Integer(3)) {
+            SqlCipherProfile::SqlCipher3
+        } else {
+            SqlCipherProfile::SqlCipher4
+        };
+        let cipher = SqlCipherKey::from_hex(key.expose())
+            .map_err(|_| blocked(RecoveryStatus::Malformed, "invalid_database_key"))?;
+        let inspection =
+            blocking(|| input.with_input(|input| inspect_database(input, &cipher, profile)));
+        check_cancel(cancel)?;
+        if inspection.is_ok_and(|value| {
+            ["messages", "conversations"]
+                .iter()
+                .all(|name| value.tables.iter().any(|table| table == name))
+        }) {
+            let binding = serde_json::to_string(&(
+                &job.target_id,
+                job.inventory_run_id,
+                profile,
+                &job.sources,
+            ))?;
+            let id = scoped_id(
+                "recovery-candidate-",
+                job.scope,
+                job.inventory_run_id,
+                &binding,
+            );
+            job.candidates.push(RecoveryCandidate {
+                id: id.clone(),
+                label: "Retained configuration key".into(),
+                source_role: "signal_config".into(),
+                source_field: "key".into(),
+                validation: "sqlcipher_schema_access".into(),
+            });
+            if session.candidate(&job.target_id) == Some(id.as_str()) {
+                job.selected_candidate = Some(id);
+                job.method = Some("retained_config_key".into());
+                return Ok(Some(key));
+            }
+        } else {
+            job.findings
+                .push("retained_config_key_not_validated".into());
+        }
+    }
+    if session.candidate(&job.target_id).is_some() {
+        return Err(blocked(
+            RecoveryStatus::ValidationFailed,
+            "recovery_candidate_stale",
         ));
     }
     let key = match job.platform {

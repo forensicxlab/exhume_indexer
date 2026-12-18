@@ -19,6 +19,16 @@ where
         cancel,
     } = context;
     check_cancel(cancel)?;
+    if stores::supports(&job.parser) {
+        return secrets::process(PreparationContext {
+            pool,
+            filesystem: fs,
+            session,
+            job,
+            cancel,
+        })
+        .await;
+    }
     let parser = registry
         .get(job.parser.as_str())
         .ok_or_else(|| blocked(RecoveryStatus::Unsupported, "parser_not_registered"))?;
