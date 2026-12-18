@@ -204,7 +204,7 @@ pub fn correlate(
                     continue;
                 }
                 let delta = left.utc_ms.zip(right.utc_ms).map(|(a, b)| a.abs_diff(b));
-                if kind == "message" && !delta.is_some_and(|d| d <= window_ms) {
+                if kind == "message" && delta.is_none_or(|d| d > window_ms) {
                     continue;
                 }
                 let rule = match kind {
